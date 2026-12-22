@@ -11,6 +11,7 @@ import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.protocol.player.UserProfile;
 import com.github.retrooper.packetevents.protocol.world.Location;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBundle;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -115,7 +116,8 @@ class AllEntitySpawnWireTest {
                             + packet.getClass().getSimpleName());
             packet.setBuffer(buffer);
             packet.write();
-            assertTrue(buffers.writerIndex(buffer) > 0, () ->
+            // Bundle delimiters carry no payload.
+            assertTrue(packet instanceof WrapperPlayServerBundle || buffers.writerIndex(buffer) > 0, () ->
                     serverVersion + ":" + type.getName() + " wrote an empty "
                             + packet.getClass().getSimpleName());
         } finally {

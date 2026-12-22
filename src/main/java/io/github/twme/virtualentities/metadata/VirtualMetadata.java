@@ -7,17 +7,21 @@ import com.github.retrooper.packetevents.protocol.item.ItemStack;
 import com.github.retrooper.packetevents.protocol.nbt.NBTCompound;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /** Mutable, type-safe metadata values backed by a versioned schema. */
 public final class VirtualMetadata {
     private final EntityMetadataSchema schema;
     private final Map<String, Value> values = new LinkedHashMap<>();
+    private final Set<String> changedFields = new LinkedHashSet<>();
 
     public VirtualMetadata(EntityMetadataSchema schema) {
         this.schema = Objects.requireNonNull(schema, "schema");
@@ -41,6 +45,7 @@ public final class VirtualMetadata {
                         checkedValue
                 )
         );
+        changedFields.add(key.fieldName());
         return this;
     }
 
@@ -85,6 +90,7 @@ public final class VirtualMetadata {
                 key.fieldName(),
                 new Value(resolved.field().index(), resolved.type(), updated, key.type(), updated)
         );
+        changedFields.add(key.fieldName());
         return this;
     }
 
@@ -125,13 +131,34 @@ public final class VirtualMetadata {
     }
 
     public synchronized VirtualMetadata remove(MetadataKey<?> key) {
-        values.remove(Objects.requireNonNull(key, "key").fieldName());
+        String fieldName = Objects.requireNonNull(key, "key").fieldName();
+        values.remove(fieldName);
+        changedFields.remove(fieldName);
         return this;
     }
 
     public synchronized List<EntityData<?>> entityData() {
+        return entityData(values.values());
+    }
+
+    /**
+     * Returns every field assigned since the previous call and marks those assignments as synchronized.
+     * Assigning an equal value still counts as a change, because clients restart some effects, such as
+     * display interpolation, whenever a field is received again.
+     * {@code VirtualEntity} calls this while sending metadata; calling it elsewhere hides the returned
+     * fields from {@code VirtualEntity#syncMetadataChanges()}.
+     *
+     * @return the assigned fields ordered by index
+     */
+    public synchronized List<EntityData<?>> takeChangedEntityData() {
+        List<Value> changed = changedFields.stream().map(values::get).toList();
+        changedFields.clear();
+        return entityData(changed);
+    }
+
+    private static List<EntityData<?>> entityData(Collection<Value> values) {
         List<EntityData<?>> result = new ArrayList<>(values.size());
-        for (Value value : values.values()) {
+        for (Value value : values) {
             result.add(value.toEntityData());
         }
         result.sort(java.util.Comparator.comparingInt(EntityData::getIndex));

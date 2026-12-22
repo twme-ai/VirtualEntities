@@ -74,6 +74,8 @@ public final class EntityMetadataRegistry {
             Map.entry("tnt_minecart", "Minecart TNT")
     );
 
+    private static final int FIRST_YEAR_BASED_MAJOR = 26;
+
     private final ClassLoader classLoader;
     private final List<String> versionOrder;
     private final Set<String> versions;
@@ -113,7 +115,9 @@ public final class EntityMetadataRegistry {
 
     /**
      * Resolves the best bundled snapshot at or before a requested release.
-     * Exact snapshot names, such as weekly releases, are accepted as-is.
+     * Exact snapshot names, such as weekly releases, are accepted as-is. A release newer than every
+     * bundled snapshot is rejected, except for a hotfix of the newest bundled year-based release:
+     * {@code 26.4.1} uses the {@code 26.4} layout.
      */
     public String resolveVersion(String requestedVersion) {
         Objects.requireNonNull(requestedVersion, "requestedVersion");
@@ -129,7 +133,7 @@ public final class EntityMetadataRegistry {
                 .flatMap(Optional::stream)
                 .max(Release::compareTo)
                 .orElseThrow(() -> new IllegalStateException("No numeric entity-data snapshots are bundled"));
-        if (requested.compareTo(newest) > 0) {
+        if (requested.compareTo(newest) > 0 && !requested.isHotfixOf(newest)) {
             throw new IllegalArgumentException(
                     "Entity-data version '" + requestedVersion + "' is newer than the latest bundled snapshot '"
                             + newest + "'"
@@ -269,6 +273,14 @@ public final class EntityMetadataRegistry {
                     matcher.group(2) == null ? 0 : Integer.parseInt(matcher.group(2)),
                     matcher.group(3) == null ? 0 : Integer.parseInt(matcher.group(3))
             ));
+        }
+
+        /** Only year-based releases qualify: 1.x patch releases regularly changed metadata layouts. */
+        private boolean isHotfixOf(Release other) {
+            return major >= FIRST_YEAR_BASED_MAJOR
+                    && major == other.major
+                    && minor == other.minor
+                    && patch > other.patch;
         }
 
         @Override

@@ -9,6 +9,7 @@ import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.Location;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientAttack;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientInteractEntity;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityAnimation.EntityAnimationType;
 import io.github.twme.virtualentities.VirtualEntities;
 import io.github.twme.virtualentities.VirtualEntity;
 import io.github.twme.virtualentities.VirtualEntityInteraction;
@@ -75,7 +76,7 @@ public final class VirtualEntitiesIntegrationPlugin extends JavaPlugin {
         }
         List<VirtualEntity> previous = testEntities.remove(player.getUniqueId());
         if (previous != null) {
-            previous.forEach(VirtualEntity::remove);
+            entities.removeAll(previous);
         }
 
         User user = PacketEvents.getAPI().getPlayerManager().getUser(player);
@@ -90,6 +91,8 @@ public final class VirtualEntitiesIntegrationPlugin extends JavaPlugin {
                 .set(GeneratedEntityMetadataKeys.Pig.BOOST_TIME, 10);
         pig.onInteraction(interaction -> {
             if (interaction.action() == VirtualEntityInteraction.Action.ATTACK) {
+                pig.playHurtAnimation(0).playAnimation(EntityAnimationType.SWING_MAIN_ARM);
+                entities.removeAll(testEntities.remove(player.getUniqueId()));
                 player.sendMessage("VE_ATTACK_OK");
             }
         });
@@ -140,7 +143,7 @@ public final class VirtualEntitiesIntegrationPlugin extends JavaPlugin {
                                     translation.getZ()
                             )
                     );
-                    child.syncMetadata();
+                    child.syncMetadataChanges();
                     root.teleport(new Location(
                             anchorLocation.getX() + 1,
                             anchorLocation.getY(),

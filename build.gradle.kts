@@ -35,10 +35,10 @@ dependencies {
 
     testImplementation("com.github.retrooper:packetevents-api:${property("packetEventsVersion")}")
     testImplementation("com.github.retrooper:packetevents-netty-common:${property("packetEventsVersion")}")
-    testImplementation("io.netty:netty-all:4.2.17.Final")
+    testImplementation("io.netty:netty-all:4.2.19.Final")
     testImplementation("net.kyori:adventure-api:4.26.1")
     testImplementation("net.kyori:adventure-nbt:4.26.1")
-    testImplementation("org.mockito:mockito-core:5.23.0")
+    testImplementation("org.mockito:mockito-core:5.24.0")
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
@@ -172,6 +172,18 @@ publishing {
         create<MavenPublication>("mavenJava") {
             from(components["java"])
             pom {
+                // Gradle publishes compileOnlyApi as Maven "compile", which makes Maven consumers shade a
+                // second PacketEvents. The platform supplies these at runtime, so publish them as "provided".
+                withXml {
+                    val dependencies = (asNode().get("dependencies") as groovy.util.NodeList)
+                        .filterIsInstance<groovy.util.Node>()
+                        .flatMap { it.children().filterIsInstance<groovy.util.Node>() }
+                    fun groovy.util.Node.child(name: String) =
+                        (get(name) as groovy.util.NodeList).filterIsInstance<groovy.util.Node>().single()
+                    dependencies
+                        .filter { it.child("groupId").text() in setOf("com.github.retrooper", "net.kyori") }
+                        .forEach { it.child("scope").setValue("provided") }
+                }
                 name = "VirtualEntities"
                 description = "Version-aware virtual Minecraft entities powered by PacketEvents."
                 url = "https://github.com/twme-ai/VirtualEntities"

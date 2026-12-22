@@ -102,7 +102,12 @@ try {
 
   const packetTrace = []
   bot._client.on('packet', (data, metadata) => {
-    packetTrace.push({ name: metadata.name, entityId: data?.entityId })
+    packetTrace.push({
+      name: metadata.name,
+      entityId: data?.entityId,
+      entityIds: data?.entityIds,
+      metadataKeys: metadata.name === 'entity_metadata' ? data.metadata.map(entry => entry.key) : undefined
+    })
   })
 
   const readyMessage = waitForMessage(bot, 'VE_READY:')
@@ -145,6 +150,14 @@ try {
       Math.abs(current.metadata[translationIndex]?.x - 2) < 0.01,
     'Text Display metadata'
   )
+  const spawnBundled = packetTrace.some((packet, index) =>
+    packet.name === 'bundle_delimiter' &&
+    packetTrace[index + 1]?.name === 'spawn_entity' &&
+    packetTrace[index + 1]?.entityId === childId &&
+    packetTrace[index + 2]?.name === 'entity_metadata' &&
+    packetTrace[index + 3]?.name === 'bundle_delimiter'
+  )
+  if (!spawnBundled) throw new Error(`Spawn bundle was not observed: ${JSON.stringify(packetTrace)}`)
   const rootInitialX = root.position.x
   packetTrace.length = 0
 
@@ -166,6 +179,7 @@ try {
     packet.name === 'bundle_delimiter' &&
     packetTrace[index + 1]?.name === 'entity_metadata' &&
     packetTrace[index + 1]?.entityId === childId &&
+    packetTrace[index + 1]?.metadataKeys.length === 1 &&
     packetTrace[index + 2]?.name === 'sync_entity_position' &&
     packetTrace[index + 2]?.entityId === rootId &&
     packetTrace[index + 3]?.name === 'bundle_delimiter'
@@ -178,6 +192,17 @@ try {
   bot.attack(entity)
   await attackMessage
 
+  for (const name of ['hurt_animation', 'animation']) {
+    if (!packetTrace.some(packet => packet.name === name && packet.entityId === entityId)) {
+      throw new Error(`Missing ${name}: ${JSON.stringify(packetTrace.slice(-20))}`)
+    }
+  }
+  const removal = packetTrace.find(packet => packet.name === 'entity_destroy' && packet.entityIds.includes(entityId))
+  if (!removal || ![rootId, childId].every(id => removal.entityIds.includes(id))) {
+    throw new Error(`Grouped removal was not observed: ${JSON.stringify(removal)}`)
+  }
+  if ([entityId, rootId, childId].some(id => bot.entities[id])) throw new Error('Removed entities are still visible')
+
   console.log(JSON.stringify({
     entityId,
     type: entity.name,
@@ -187,7 +212,11 @@ try {
     attack: true,
     textDisplay: child.metadata[textIndex].value,
     rootAnchorRelocation: true,
-    bundle: true
+    bundle: true,
+    spawnBundle: true,
+    metadataChanges: true,
+    animations: true,
+    groupedRemoval: true
   }))
   bot.quit('e2e complete')
 } catch (error) {
