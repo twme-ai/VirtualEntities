@@ -6,11 +6,13 @@ import com.github.retrooper.packetevents.protocol.attribute.Attribute;
 import com.github.retrooper.packetevents.protocol.entity.EntityPositionData;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityType;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
+import com.github.retrooper.packetevents.protocol.component.builtin.item.ItemSwingAnimation;
 import com.github.retrooper.packetevents.protocol.item.ItemStack;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.protocol.player.Equipment;
 import com.github.retrooper.packetevents.protocol.player.EquipmentSlot;
 import com.github.retrooper.packetevents.protocol.player.GameMode;
+import com.github.retrooper.packetevents.protocol.player.InteractionHand;
 import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.player.UserProfile;
 import com.github.retrooper.packetevents.protocol.world.Direction;
@@ -19,6 +21,8 @@ import com.github.retrooper.packetevents.protocol.world.PaintingType;
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityAnimation;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityAnimation.EntityAnimationType;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityHeadLook;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityPositionSync;
@@ -28,6 +32,8 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEn
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityTeleport;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityVelocity;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityEquipment;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityStatus;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerHurtAnimation;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetPassengers;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnExperienceOrb;
@@ -35,6 +41,7 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSp
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnPainting;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnPlayer;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnWeatherEntity;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSwingAnimation;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateAttributes;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfo;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoRemove;
@@ -64,6 +71,9 @@ import java.util.function.Function;
  * are released and are serialized per viewer UUID by the owning manager.
  */
 public final class VirtualEntity {
+    /** Vanilla's default swing: whack over six ticks. */
+    private static final int SWING_DURATION_TICKS = 6;
+
     private final VirtualEntityManager manager;
     private final int entityId;
     private final UUID uuid;
@@ -124,6 +134,10 @@ public final class VirtualEntity {
             this.metadata = new VirtualMetadata(schema);
         }
         manager.register(this);
+    }
+
+    boolean belongsTo(VirtualEntityManager candidate) {
+        return manager == candidate;
     }
 
     static Builder builder(VirtualEntityManager manager, EntityType type) {
@@ -648,6 +662,10 @@ public final class VirtualEntity {
                 }
                 this.location = checked;
                 this.spawned = true;
+                if (metadata != null) {
+                    // Every viewer receives the complete metadata below.
+                    metadata.takeChangedEntityData();
+                }
                 currentViewers = List.copyOf(viewers.values());
             }
             Throwable failure = null;
@@ -876,13 +894,116 @@ public final class VirtualEntity {
         }
     }
 
+    /** Sends every assigned metadata field to current viewers. */
     public VirtualEntity syncMetadata() {
+        return syncMetadata(false);
+    }
+
+    /**
+     * Sends only the metadata fields assigned since the last metadata synchronization or spawn.
+     * Assigning an equal value counts as a change, so interpolation can be restarted by setting its start
+     * delay again. Sends nothing when no field was assigned. Viewers added later still receive all fields.
+     *
+     * @return this entity
+     */
+    public VirtualEntity syncMetadataChanges() {
+        return syncMetadata(true);
+    }
+
+    /**
+     * Plays a one-time animation for current viewers. It is not retained or replayed to later viewers.
+     * The packet matching the server version is selected automatically.
+     *
+     * @param animation the animation; swings require a living entity and {@code WAKE_UP} requires a player
+     * @return this entity
+     * @throws IllegalArgumentException if clients cannot apply the animation to this entity type
+     */
+    public VirtualEntity playAnimation(EntityAnimationType animation) {
+        Objects.requireNonNull(animation, "animation");
+        return switch (animation) {
+            case SWING_MAIN_ARM -> playSwing(animation, InteractionHand.MAIN_HAND);
+            case SWING_OFF_HAND -> playSwing(animation, InteractionHand.OFF_HAND);
+            case HURT -> playHurtAnimation(0);
+            case WAKE_UP -> {
+                requireAnimatable(type == EntityTypes.PLAYER, animation);
+                yield playEffect(new WrapperPlayServerEntityAnimation(entityId, animation));
+            }
+            default -> playEffect(new WrapperPlayServerEntityAnimation(entityId, animation));
+        };
+    }
+
+    /**
+     * Plays the red hurt flash and tilt for current viewers without a damage sound.
+     *
+     * @param yaw the direction the damage comes from, in degrees relative to the entity; ignored before 1.19.4
+     * @return this entity
+     */
+    public VirtualEntity playHurtAnimation(float yaw) {
+        validateFinite(yaw, "yaw");
+        return playEffect(serverVersion().isNewerThanOrEquals(ServerVersion.V_1_19_4)
+                ? new WrapperPlayServerHurtAnimation(entityId, yaw)
+                : new WrapperPlayServerEntityAnimation(entityId, EntityAnimationType.HURT));
+    }
+
+    /**
+     * Sends a raw entity status (entity event) to current viewers. Its meaning depends on the entity type
+     * and protocol version. It is not retained or replayed to later viewers.
+     *
+     * @param status the signed status byte
+     * @return this entity
+     */
+    public VirtualEntity playStatus(int status) {
+        if (status < Byte.MIN_VALUE || status > Byte.MAX_VALUE) {
+            throw new IllegalArgumentException("status must fit in a signed byte");
+        }
+        return playEffect(new WrapperPlayServerEntityStatus(entityId, status));
+    }
+
+    private VirtualEntity playSwing(EntityAnimationType animation, InteractionHand hand) {
+        // Clients cast the target of a swing, so another type would disconnect them.
+        requireAnimatable(type.isInstanceOf(EntityTypes.LIVINGENTITY), animation);
+        return playEffect(serverVersion().isNewerThanOrEquals(ServerVersion.V_26_3)
+                ? new WrapperPlayServerSwingAnimation(entityId, hand, defaultSwing())
+                : new WrapperPlayServerEntityAnimation(entityId, animation));
+    }
+
+    private static ItemSwingAnimation defaultSwing() {
+        return new ItemSwingAnimation(ItemSwingAnimation.Type.WHACK, SWING_DURATION_TICKS);
+    }
+
+    private void requireAnimatable(boolean supported, EntityAnimationType animation) {
+        if (!supported) {
+            throw new IllegalArgumentException(animation + " cannot be played by " + type.getName());
+        }
+    }
+
+    private VirtualEntity playEffect(PacketWrapper<?> packet) {
+        try (EntityOperation ignored = operation()) {
+            List<VirtualViewer> currentViewers;
+            synchronized (this) {
+                ensureSpawned();
+                currentViewers = List.copyOf(viewers.values());
+            }
+            broadcast(currentViewers, packet);
+            return this;
+        }
+    }
+
+    private VirtualEntity syncMetadata(boolean changesOnly) {
         try (EntityOperation ignored = operation()) {
             List<VirtualViewer> currentViewers;
             List<com.github.retrooper.packetevents.protocol.entity.data.EntityData<?>> entityData;
             synchronized (this) {
                 ensureSpawned();
-                entityData = metadata == null ? List.of() : metadata.entityData();
+                if (metadata == null) {
+                    entityData = List.of();
+                } else {
+                    // Taken first: a concurrent assignment is then sent now, later, or twice, but never lost.
+                    entityData = metadata.takeChangedEntityData();
+                    if (!changesOnly) {
+                        entityData = metadata.entityData();
+                    }
+                }
                 currentViewers = entityData.isEmpty() ? List.of() : List.copyOf(viewers.values());
             }
             if (!entityData.isEmpty()) {
@@ -959,16 +1080,14 @@ public final class VirtualEntity {
             }
             currentVehicle = vehicle;
         }
-        for (PacketWrapper<?> packet : packets) {
-            manager.send(viewer, packet);
-        }
         WrapperPlayServerSetPassengers passengerState = passengersPacket(viewer);
         if (passengerState.getPassengers().length > 0) {
-            manager.send(viewer, passengerState);
+            packets.add(passengerState);
         }
-        if (currentVehicle != null) {
-            currentVehicle.syncPassengersForViewer(viewer);
+        if (currentVehicle != null && currentVehicle.isSpawnedFor(viewer)) {
+            packets.add(currentVehicle.passengersPacket(viewer));
         }
+        manager.sendTogether(viewer, packets);
     }
 
     private void destroyOn(VirtualViewer viewer) {
@@ -1174,12 +1293,13 @@ public final class VirtualEntity {
     }
 
     private void syncPassengersForViewer(VirtualViewer viewer) {
-        synchronized (this) {
-            if (!spawned || !viewers.containsKey(viewer.id())) {
-                return;
-            }
+        if (isSpawnedFor(viewer)) {
+            manager.send(viewer, passengersPacket(viewer));
         }
-        manager.send(viewer, passengersPacket(viewer));
+    }
+
+    private synchronized boolean isSpawnedFor(VirtualViewer viewer) {
+        return spawned && viewers.containsKey(viewer.id());
     }
 
     private void detachPassengerRelationships() {

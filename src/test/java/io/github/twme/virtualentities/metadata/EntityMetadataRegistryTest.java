@@ -153,6 +153,8 @@ class EntityMetadataRegistryTest {
         assertEquals("1.21.9", registry.resolveVersion("1.21.10"));
         assertEquals("1.17", registry.resolveVersion("1.18.2"));
         assertThrows(IllegalArgumentException.class, () -> registry.resolveVersion("27.0"));
+        assertThrows(IllegalArgumentException.class, () -> registry.resolveVersion("26.5"));
+        assertEquals("26.4", registry.resolveVersion("26.4.1"));
         assertEquals("Mushroom Cow", registry.schema("1.21.11", entityType("mooshroom", null)).entityName());
 
         EntityType boat = entityType("boat", null);

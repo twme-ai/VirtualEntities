@@ -179,10 +179,10 @@ class VirtualEntityManagerBundleTest {
         List<PacketWrapper<?>> latePackets = new ArrayList<>();
         entity.addViewer(viewer(UUID.randomUUID(), ClientVersion.V_1_21_11, latePackets));
 
-        WrapperPlayServerSpawnEntity spawn = assertInstanceOf(WrapperPlayServerSpawnEntity.class, latePackets.get(0));
+        WrapperPlayServerSpawnEntity spawn = assertInstanceOf(WrapperPlayServerSpawnEntity.class, latePackets.get(1));
         WrapperPlayServerEntityMetadata metadata = assertInstanceOf(
                 WrapperPlayServerEntityMetadata.class,
-                latePackets.get(1)
+                latePackets.get(2)
         );
         assertEquals(9, spawn.getPosition().getX());
         assertEquals(translation, metadata.getEntityMetadata().stream()
@@ -190,7 +190,8 @@ class VirtualEntityManagerBundleTest {
                 .findFirst()
                 .orElseThrow()
                 .getValue());
-        assertTrue(latePackets.stream().noneMatch(WrapperPlayServerBundle.class::isInstance));
+        assertEquals(4, latePackets.size());
+        assertDelimiterPair(latePackets);
     }
 
     @Test

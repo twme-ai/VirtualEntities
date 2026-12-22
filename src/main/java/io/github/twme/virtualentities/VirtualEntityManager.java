@@ -1,5 +1,7 @@
 package io.github.twme.virtualentities;
 
+import com.github.retrooper.packetevents.PacketEvents;
+import com.github.retrooper.packetevents.manager.server.ServerVersion;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityType;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
@@ -9,11 +11,14 @@ import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientAttack;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientInteractEntity;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBundle;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
 import io.github.twme.virtualentities.metadata.EntityMetadataRegistry;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.IntStream;
 
 /**
  * Owns virtual entity identity, canonical viewer transports, outbound ordering, and lookup for one library instance.
@@ -102,7 +108,6 @@ public final class VirtualEntityManager implements AutoCloseable {
             state.lock.lock();
             try {
                 state.viewer = replacement;
-                state.generation++;
                 replayViewerReplacement(replacement, null);
             } finally {
                 state.lock.unlock();
@@ -160,6 +165,40 @@ public final class VirtualEntityManager implements AutoCloseable {
             updateFailure.addSuppressed(flushFailure);
         }
         rethrow(updateFailure);
+    }
+
+    /**
+     * Removes several entities of this manager as one client update. Vehicles are removed before their
+     * passengers, so each viewer usually receives a single packet naming every removed entity.
+     * Entities that were already removed are ignored.
+     *
+     * @param entities the entities to remove
+     */
+    public void removeAll(Collection<VirtualEntity> entities) {
+        List<VirtualEntity> ordered = new ArrayList<>(entities);
+        for (VirtualEntity entity : ordered) {
+            if (!entity.belongsTo(this)) {
+                throw new IllegalArgumentException("Entity belongs to another manager: " + entity.entityId());
+            }
+        }
+        ordered.removeIf(VirtualEntity::isRemoved);
+        if (ordered.isEmpty()) {
+            return;
+        }
+        bundle(() -> {
+            Map<VirtualEntity, Integer> depths = new IdentityHashMap<>();
+            ordered.forEach(entity -> depths.computeIfAbsent(entity, VirtualEntityManager::vehicleDepth));
+            ordered.sort(Comparator.comparingInt(depths::get));
+            ordered.forEach(VirtualEntity::remove);
+        });
+    }
+
+    private static int vehicleDepth(VirtualEntity entity) {
+        int depth = 0;
+        for (var vehicle = entity.vehicle(); vehicle.isPresent(); vehicle = vehicle.get().vehicle()) {
+            depth++;
+        }
+        return depth;
     }
 
     /** Filters and dispatches a pre-26.1 interact-entity packet when it targets a visible entity. */
@@ -248,7 +287,6 @@ public final class VirtualEntityManager implements AutoCloseable {
                 }
                 if (resolved.viewer != viewer) {
                     resolved.viewer = viewer;
-                    resolved.generation++;
                 }
                 success = true;
                 return resolved;
@@ -278,7 +316,6 @@ public final class VirtualEntityManager implements AutoCloseable {
                 state.memberships--;
                 if (state.memberships == 0) {
                     state.viewer = null;
-                    state.generation++;
                     return null;
                 }
                 return state;
@@ -315,10 +352,30 @@ public final class VirtualEntityManager implements AutoCloseable {
         }
         BundleContext context = activeBundle.get();
         if (context != null) {
-            context.enqueue(viewer.id(), state.generation, packet);
+            context.enqueue(viewer.id(), state.viewer, packet);
             return;
         }
         sendNow(viewer.id(), packet);
+    }
+
+    /** Sends packets that one client must apply together, bundling them when its protocol allows it. */
+    void sendTogether(VirtualViewer viewer, List<PacketWrapper<?>> packets) {
+        if (packets.size() == 1 || activeBundle.get() != null) {
+            packets.forEach(packet -> send(viewer, packet));
+            return;
+        }
+        ViewerState state = viewerStates.get(viewer.id());
+        if (state == null) {
+            return;
+        }
+        state.lock.lock();
+        try {
+            if (state.viewer != null) {
+                flushLocked(state.viewer, packets);
+            }
+        } finally {
+            state.lock.unlock();
+        }
     }
 
     void sendDirect(VirtualViewer viewer, PacketWrapper<?> packet) {
@@ -414,24 +471,55 @@ public final class VirtualEntityManager implements AutoCloseable {
     }
 
     private void flush(PendingViewer pending) {
+        List<PacketWrapper<?>> packets = mergeAdjacentRemovals(pending.packets());
         ViewerState state = viewerStates.get(pending.viewerId());
         if (state == null) {
+            // The bundle ended the viewer's last membership; its removal packets still have to arrive.
+            flushLocked(pending.viewer(), packets);
             return;
         }
         state.lock.lock();
         try {
-            VirtualViewer viewer = state.viewer;
-            if (viewer == null || state.generation != pending.generation()) {
-                return;
+            if (state.viewer == pending.viewer()) {
+                flushLocked(state.viewer, packets);
             }
-            flushLocked(viewer, pending.packets());
         } finally {
             state.lock.unlock();
         }
     }
 
+    private static List<PacketWrapper<?>> mergeAdjacentRemovals(List<PacketWrapper<?>> packets) {
+        // Minecraft 1.17 removes exactly one entity per packet.
+        if (PacketEvents.getAPI().getServerManager().getVersion() == ServerVersion.V_1_17) {
+            return packets;
+        }
+        List<PacketWrapper<?>> merged = new ArrayList<>(packets.size());
+        for (int index = 0; index < packets.size(); index++) {
+            if (!(packets.get(index) instanceof WrapperPlayServerDestroyEntities)) {
+                merged.add(packets.get(index));
+                continue;
+            }
+            IntStream.Builder entityIds = IntStream.builder();
+            int end = index;
+            while (end < packets.size() && packets.get(end) instanceof WrapperPlayServerDestroyEntities removal) {
+                for (int entityId : removal.getEntityIds()) {
+                    entityIds.add(entityId);
+                }
+                end++;
+            }
+            merged.add(end == index + 1
+                    ? packets.get(index)
+                    : new WrapperPlayServerDestroyEntities(entityIds.build().toArray()));
+            index = end - 1;
+        }
+        return merged;
+    }
+
     private static void flushLocked(VirtualViewer viewer, List<PacketWrapper<?>> packets) {
-        boolean bundled = viewer.clientVersion().isNewerThanOrEquals(ClientVersion.V_1_19_4);
+        // Packets are encoded for the server protocol, which must know the delimiter as well.
+        boolean bundled = viewer.clientVersion().isNewerThanOrEquals(ClientVersion.V_1_19_4)
+                && PacketEvents.getAPI().getServerManager().getVersion()
+                        .isNewerThanOrEquals(ServerVersion.V_1_19_4);
         if (!bundled) {
             sendPacketsCollectingFailures(viewer, packets);
             return;
@@ -509,12 +597,12 @@ public final class VirtualEntityManager implements AutoCloseable {
     private static final class BundleContext {
         private final Map<UUID, PendingViewer> viewers = new LinkedHashMap<>();
 
-        private void enqueue(UUID viewerId, long generation, PacketWrapper<?> packet) {
+        private void enqueue(UUID viewerId, VirtualViewer viewer, PacketWrapper<?> packet) {
             PendingViewer pending = viewers.computeIfAbsent(
                     viewerId,
-                    ignored -> new PendingViewer(viewerId, generation)
+                    ignored -> new PendingViewer(viewerId, viewer)
             );
-            if (pending.generation() != generation) {
+            if (pending.viewer() != viewer) {
                 throw new IllegalStateException("Viewer transport changed inside a bundle scope");
             }
             pending.packets().add(packet);
@@ -525,9 +613,9 @@ public final class VirtualEntityManager implements AutoCloseable {
         }
     }
 
-    private record PendingViewer(UUID viewerId, long generation, List<PacketWrapper<?>> packets) {
-        private PendingViewer(UUID viewerId, long generation) {
-            this(viewerId, generation, new ArrayList<>());
+    private record PendingViewer(UUID viewerId, VirtualViewer viewer, List<PacketWrapper<?>> packets) {
+        private PendingViewer(UUID viewerId, VirtualViewer viewer) {
+            this(viewerId, viewer, new ArrayList<>());
         }
     }
 
@@ -552,7 +640,6 @@ public final class VirtualEntityManager implements AutoCloseable {
         private final ReentrantLock lock = new ReentrantLock();
         private VirtualViewer viewer;
         private int memberships;
-        private long generation;
     }
 
     private static final class Holder<T> {

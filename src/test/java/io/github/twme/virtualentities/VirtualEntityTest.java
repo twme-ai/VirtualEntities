@@ -17,6 +17,7 @@ import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.Location;
 import com.github.retrooper.packetevents.resources.ResourceLocation;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBundle;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityPositionSync;
@@ -50,6 +51,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -81,11 +83,20 @@ class VirtualEntityTest {
         return namedType("test");
     }
 
+    /** Records packet content only; delimiters are covered by VirtualEntityBatchingTest. */
+    private static Consumer<PacketWrapper<?>> ignoringDelimiters(List<PacketWrapper<?>> packets) {
+        return packet -> {
+            if (!(packet instanceof WrapperPlayServerBundle)) {
+                packets.add(packet);
+            }
+        };
+    }
+
     @Test
     void managesViewerLifecycleAndPackets() {
         VirtualEntityManager manager = VirtualEntities.create(new AtomicEntityIdProvider(100));
         List<PacketWrapper<?>> packets = new ArrayList<>();
-        VirtualViewer viewer = VirtualViewer.of(UUID.randomUUID(), packets::add);
+        VirtualViewer viewer = VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets));
         VirtualEntity entity = manager.entity(testType()).build().addViewer(viewer);
 
         entity.spawn(new Location(1, 2, 3, 10, 20));
@@ -113,7 +124,7 @@ class VirtualEntityTest {
                 .spawn(new Location(0, 64, 0, 0, 0));
         List<PacketWrapper<?>> packets = new ArrayList<>();
 
-        entity.addViewer(VirtualViewer.of(UUID.randomUUID(), packets::add));
+        entity.addViewer(VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets)));
 
         assertEquals(1, packets.size());
         assertInstanceOf(WrapperPlayServerSpawnEntity.class, packets.get(0));
@@ -132,7 +143,7 @@ class VirtualEntityTest {
                 .addPassenger(passenger);
 
         List<PacketWrapper<?>> packets = new ArrayList<>();
-        VirtualViewer viewer = VirtualViewer.of(UUID.randomUUID(), packets::add);
+        VirtualViewer viewer = VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets));
         passenger.addViewer(viewer).spawn(new Location(0, 65, 0, 0, 0));
         packets.clear();
         vehicle.addViewer(viewer);
@@ -166,10 +177,10 @@ class VirtualEntityTest {
         VirtualEntity passenger = manager.entity(testType()).build();
         UUID sharedId = UUID.randomUUID();
         List<PacketWrapper<?>> sharedPackets = new ArrayList<>();
-        VirtualViewer sharedViewer = VirtualViewer.of(sharedId, sharedPackets::add);
+        VirtualViewer sharedViewer = VirtualViewer.of(sharedId, ignoringDelimiters(sharedPackets));
         UUID vehicleOnlyId = UUID.randomUUID();
         List<PacketWrapper<?>> vehicleOnlyPackets = new ArrayList<>();
-        VirtualViewer vehicleOnly = VirtualViewer.of(vehicleOnlyId, vehicleOnlyPackets::add);
+        VirtualViewer vehicleOnly = VirtualViewer.of(vehicleOnlyId, ignoringDelimiters(vehicleOnlyPackets));
 
         vehicle.addViewer(sharedViewer).addViewer(vehicleOnly).spawn(new Location(0, 64, 0, 0, 0));
         passenger.spawn(new Location(0, 65, 0, 0, 0));
@@ -232,7 +243,7 @@ class VirtualEntityTest {
         VirtualEntityManager manager = VirtualEntities.create(new AtomicEntityIdProvider(375));
         List<PacketWrapper<?>> packets = new ArrayList<>();
         VirtualViewer legacy = VirtualViewer.of(
-                UUID.randomUUID(), ClientVersion.V_1_19_3, packets::add);
+                UUID.randomUUID(), ClientVersion.V_1_19_3, ignoringDelimiters(packets));
         VirtualEntity vehicle = manager.entity(EntityTypes.PIG).build()
                 .addViewer(legacy).spawn(new Location(0, 64, 0, 0, 0));
         VirtualEntity unsupportedPassenger = manager.entity(EntityTypes.TEXT_DISPLAY).build()
@@ -264,7 +275,7 @@ class VirtualEntityTest {
     void sendsStateChangesImmediatelyAndValidatesPassengerOwnership() {
         VirtualEntityManager manager = VirtualEntities.create(new AtomicEntityIdProvider(500));
         List<PacketWrapper<?>> packets = new ArrayList<>();
-        VirtualViewer viewer = VirtualViewer.of(UUID.randomUUID(), packets::add);
+        VirtualViewer viewer = VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets));
         VirtualEntity vehicle = manager.entity(testType()).build()
                 .addViewer(viewer)
                 .spawn(new Location(0, 64, 0, 0, 0));
@@ -323,7 +334,7 @@ class VirtualEntityTest {
                 .build()
                 .setGameMode(GameMode.CREATIVE)
                 .setLatency(42)
-                .addViewer(VirtualViewer.of(UUID.randomUUID(), packets::add))
+                .addViewer(VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets)))
                 .spawn(new Location(0, 64, 0, 10, 20));
         textures.clear();
 
@@ -370,7 +381,7 @@ class VirtualEntityTest {
             VirtualEntity player = VirtualEntities.create(new AtomicEntityIdProvider(800))
                     .player(new UserProfile(UUID.randomUUID(), "LegacyGuide"))
                     .build()
-                    .addViewer(VirtualViewer.of(UUID.randomUUID(), packets::add))
+                    .addViewer(VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets)))
                     .spawn(new Location(0, 64, 0, 0, 0));
 
             assertInstanceOf(WrapperPlayServerPlayerInfo.class, packets.get(0));
@@ -389,7 +400,7 @@ class VirtualEntityTest {
             VirtualEntities.create(new AtomicEntityIdProvider(900))
                     .player(new UserProfile(UUID.randomUUID(), "HybridGuide"))
                     .build()
-                    .addViewer(VirtualViewer.of(UUID.randomUUID(), packets::add))
+                    .addViewer(VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets)))
                     .spawn(new Location(0, 64, 0, 0, 0));
             assertInstanceOf(WrapperPlayServerPlayerInfoUpdate.class, packets.get(0));
             assertInstanceOf(WrapperPlayServerSpawnPlayer.class, packets.get(1));
@@ -556,7 +567,7 @@ class VirtualEntityTest {
         VirtualEntity entity = VirtualEntities.create(new AtomicEntityIdProvider(1100))
                 .entity(testType())
                 .build()
-                .addViewer(VirtualViewer.of(UUID.randomUUID(), packets::add))
+                .addViewer(VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(packets)))
                 .spawn(new Location(0, 64, 0, 0, 0));
         packets.clear();
 
@@ -593,7 +604,7 @@ class VirtualEntityTest {
         VirtualEntity entity = VirtualEntities.create(new AtomicEntityIdProvider(1_150))
                 .entity(testType())
                 .build()
-                .addViewer(VirtualViewer.of(UUID.randomUUID(), currentPackets::add))
+                .addViewer(VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(currentPackets)))
                 .spawn(new Location(0, 64, 0, 0, 0));
         currentPackets.clear();
         Location replacement = new Location(8, 70, -3, 45, 10);
@@ -608,7 +619,7 @@ class VirtualEntityTest {
         assertEquals(45, entity.location().getYaw());
 
         List<PacketWrapper<?>> latePackets = new ArrayList<>();
-        entity.addViewer(VirtualViewer.of(UUID.randomUUID(), latePackets::add));
+        entity.addViewer(VirtualViewer.of(UUID.randomUUID(), ignoringDelimiters(latePackets)));
         WrapperPlayServerSpawnEntity spawn = assertInstanceOf(WrapperPlayServerSpawnEntity.class, latePackets.get(0));
         assertEquals(new Vector3d(8, 70, -3), spawn.getPosition());
         assertEquals(45, spawn.getYaw());
@@ -637,8 +648,8 @@ class VirtualEntityTest {
         List<PacketWrapper<?>> legacyPackets = new ArrayList<>();
         UUID modernId = UUID.randomUUID();
         List<PacketWrapper<?>> modernPackets = new ArrayList<>();
-        VirtualViewer legacy = VirtualViewer.of(legacyId, ClientVersion.V_1_19_3, legacyPackets::add);
-        VirtualViewer modern = VirtualViewer.of(modernId, ClientVersion.V_1_19_4, modernPackets::add);
+        VirtualViewer legacy = VirtualViewer.of(legacyId, ClientVersion.V_1_19_3, ignoringDelimiters(legacyPackets));
+        VirtualViewer modern = VirtualViewer.of(modernId, ClientVersion.V_1_19_4, ignoringDelimiters(modernPackets));
         User legacyUser = mock(User.class);
         UUID legacyUserId = UUID.randomUUID();
         when(legacyUser.getUUID()).thenReturn(legacyUserId);
@@ -740,7 +751,7 @@ class VirtualEntityTest {
         assertFalse(entity.hasViewer(viewerId));
 
         List<PacketWrapper<?>> retryPackets = new ArrayList<>();
-        entity.addViewer(VirtualViewer.of(viewerId, retryPackets::add));
+        entity.addViewer(VirtualViewer.of(viewerId, ignoringDelimiters(retryPackets)));
         assertTrue(entity.hasViewer(viewerId));
         assertInstanceOf(WrapperPlayServerSpawnEntity.class, retryPackets.get(0));
 
@@ -760,7 +771,7 @@ class VirtualEntityTest {
                 .addViewer(VirtualViewer.of(failedId, packet -> {
                     throw new IllegalStateException("transport failed");
                 }))
-                .addViewer(VirtualViewer.of(successfulId, successfulPackets::add));
+                .addViewer(VirtualViewer.of(successfulId, ignoringDelimiters(successfulPackets)));
 
         assertThrows(IllegalStateException.class, () -> entity.spawn(new Location(0, 64, 0, 0, 0)));
         assertTrue(entity.isSpawned());
@@ -872,7 +883,7 @@ class VirtualEntityTest {
         });
         VirtualEntity entity = manager.entity(testType()).build()
                 .addViewer(failed)
-                .addViewer(VirtualViewer.of(successfulId, successfulPackets::add))
+                .addViewer(VirtualViewer.of(successfulId, ignoringDelimiters(successfulPackets)))
                 .spawn(new Location(0, 64, 0, 0, 0));
         successfulPackets.clear();
 

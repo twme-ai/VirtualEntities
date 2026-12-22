@@ -12,7 +12,7 @@ Metadata indexes are resolved from reviewed legacy snapshots for Minecraft 1.9.4
 ## Requirements
 
 - Java 17 or newer
-- PacketEvents 2.14.0 installed by the server/proxy or supplied by your plugin
+- PacketEvents 2.15.1 installed by the server/proxy or supplied by your plugin
 - Minecraft server 1.9.4 or newer
 
 The entity lifecycle API itself is not tied to a Bukkit, Paper, or Velocity API. It works anywhere PacketEvents exposes a `User`.
@@ -24,11 +24,11 @@ Java and Minecraft compatibility are independent. VirtualEntities is compiled fo
 | Range | Status | Evidence |
 |---|---|---|
 | Minecraft 1.9.4-1.13.2 | Supported on Java 17 | Reviewed metadata snapshots, protocol-boundary tests, and Paper + Mineflayer E2E on 1.9.4, 1.12.2, and 1.13.2 |
-| Minecraft 1.14-26.3 | Supported on Java 17+ | Reviewed 1.14 patch transitions, kennytv entity-data, exhaustive schema/spawn wire matrices, and the current Paper + Mineflayer E2E |
-| Minecraft 26w14a snapshot | Partially supported on Java 17+ | Every class is structurally audited. PacketEvents 2.14.0 has no serializer for the discarded experimental `Living Block` `MovementData`/`Target` fields, so that one runtime schema is rejected explicitly. |
+| Minecraft 1.14-26.4.x | Supported on Java 17+ | Reviewed 1.14 patch transitions, kennytv entity-data, exhaustive schema/spawn wire matrices, and the current Paper + Mineflayer E2E |
+| Minecraft 26w14a snapshot | Partially supported on Java 17+ | Every class is structurally audited. PacketEvents 2.15.1 has no serializer for the discarded experimental `Living Block` `MovementData`/`Target` fields, so that one runtime schema is rejected explicitly. |
 | Minecraft 1.8.8 and older | Not supported | Requires a separate boolean-as-byte metadata codec and pre-1.9 single-passenger attach semantics |
 
-The bundled 26.4 snapshot is validated as schema data. PacketEvents 2.14.0 exposes server protocols through 26.3, so bundling 26.4 data does not establish 26.4 protocol support.
+PacketEvents 2.15.1 reports both Minecraft 26.4 and 26.4.1 as its 26.4 server protocol. Packet encoding for 26.4 is covered by the exhaustive wire matrix; the Mineflayer E2E still runs on 1.21.11 because Mineflayer cannot join 26.4 yet.
 
 The legacy compatibility layer selects the historical living-entity, player, painting, lightning, and experience-orb spawn packets and preserves the pre-1.15 embedded metadata layout. It also converts the logical `Optional<Component>` custom-name API to the pre-1.13 string serializer while retaining the logical value returned by `VirtualMetadata#get`.
 
@@ -46,13 +46,15 @@ repositories {
 
 dependencies {
     implementation("com.github.twme-ai:VirtualEntities:VERSION")
-    compileOnly("com.github.retrooper:packetevents-api:2.14.0")
+    compileOnly("com.github.retrooper:packetevents-api:2.15.1")
 }
 ```
 
 PacketEvents is intentionally a `compileOnly` dependency. Do not relocate or bundle a second PacketEvents copy when your platform already provides it.
 PacketEvents and Adventure are exposed as API dependencies in published module metadata so downstream builds can
 compile against VirtualEntities' public signatures; the server or proxy must still provide the PacketEvents runtime.
+The published Maven POM marks both as `provided`, so Maven builds must declare PacketEvents themselves and never shade a
+second copy through VirtualEntities.
 
 ## Usage
 
@@ -125,7 +127,14 @@ The reviewed descriptors cover the stable common flags (`ON_FIRE`, `CROUCHING`, 
 
 The default `metadata()` builder resolves both the current PacketEvents server version and the entity-data name. When kennytv has no exact release document, VirtualEntities selects the newest bundled numeric snapshot at or before that release. PacketEvents entity aliases and parent types are resolved automatically. The explicit `metadata(version, entityDataName)` overload remains available for custom mappings.
 
-Field names are resolved through the selected entity's complete inheritance chain. An unsupported version, entity name, or field fails immediately instead of sending a packet with a guessed index. Missing snapshots between known releases still use the nearest earlier schema, but a release newer than the latest bundled numeric snapshot is rejected until its metadata layout has been reviewed.
+`syncMetadata` sends every assigned field. For frequent updates such as animated displays, `syncMetadataChanges` sends only the fields assigned since the last synchronization. Assigning an equal value counts as a change, so a display interpolation restarts when its start delay is set again:
+
+```java
+textDisplay.metadata().set(GeneratedEntityMetadataKeys.TextDisplay.BACKGROUND_COLOR, 0x80FF0000);
+textDisplay.syncMetadataChanges();
+```
+
+Field names are resolved through the selected entity's complete inheritance chain. An unsupported version, entity name, or field fails immediately instead of sending a packet with a guessed index. Missing snapshots between known releases still use the nearest earlier schema, but a release newer than the latest bundled numeric snapshot is rejected until its metadata layout has been reviewed. Hotfixes of the latest year-based release are the exception: `26.4.1` uses the `26.4` layout.
 
 Equipment, attributes, and passenger lists are retained as entity state. Changes are sent immediately while spawned and replayed to late viewers or after a despawn/spawn cycle. Passenger packets are viewer-specific: they contain only spawned passengers visible to that viewer, and both vehicle-first and passenger-first spawn orders replay the relationship. Passenger entities must belong to the same manager; removing either side safely detaches the relationship.
 
@@ -155,7 +164,7 @@ entities.bundle(() -> {
 });
 ```
 
-Each affected 1.19.4 or newer viewer receives opening and closing bundle delimiters around every protocol-sized segment. Older clients receive the same packets unbundled and in order. Nested calls on the same thread join the outer scope. Entity state changes immediately, so viewers added later receive the final snapshot.
+On a 1.19.4 or newer server, each affected 1.19.4 or newer viewer receives opening and closing bundle delimiters around every protocol-sized segment. Older clients receive the same packets unbundled and in order. Nested calls on the same thread join the outer scope. Entity state changes immediately, so viewers added later receive the final snapshot.
 
 Bundles larger than Minecraft's 4,096-sub-packet protocol limit are emitted as multiple consecutive bundles. Closing
 the manager from inside a bundle callback is rejected. Visible operations on the same entity are linearized across
@@ -163,6 +172,26 @@ threads from state mutation through packet delivery; unrelated entities can stil
 parallel, while a manager bundle or shutdown is exclusive.
 
 Bundles do not roll back state. If the callback throws, packets queued before the failure are flushed and the original exception is rethrown. Transport failures do not prevent the manager from attempting the remaining affected viewers. The first transport failure is thrown after flushing; if the callback also failed, it is attached to the callback failure as a suppressed exception.
+
+A spawn that needs several packets, such as spawn plus metadata and equipment, is bundled automatically so clients never render the entity's default appearance. Delimiters are sent only when both the server and the viewer use 1.19.4 or newer.
+
+Remove several entities as one update with `removeAll`. Vehicles are removed first, and consecutive removals are merged into one packet per viewer:
+
+```java
+entities.removeAll(List.of(rootAnchor, firstChild, secondChild));
+```
+
+### One-time effects
+
+Animations and statuses are sent to current viewers and are not replayed to later ones:
+
+```java
+npc.playAnimation(EntityAnimationType.SWING_MAIN_ARM);
+npc.playHurtAnimation(90);
+npc.playStatus(3);
+```
+
+The matching packet is selected per server version, including the separate swing packet introduced in 26.3. Swings require a living entity and `WAKE_UP` requires a player, because clients cannot apply them to other types.
 
 ### Virtual players
 
@@ -243,9 +272,9 @@ The normal verification gate runs unit, protocol-boundary, generated-source, con
 ./gradlew clean build
 ```
 
-The all-entity matrices are data-driven and expand automatically when PacketEvents or bundled entity-data changes. At `0.10.0` they cover every one of the 5,257 snapshot/entity schemas, every one of the 7,017 registered server-version/entity schema combinations, and actual Netty encoding for all 7,017 corresponding spawn sequences. Abstract entity-data classes and snapshot-only classes are covered by the schema matrix; every concrete PacketEvents type registered for each of the 60 supported server protocol versions is also covered by the wire matrix. Reviewed unsupported snapshot fields must be listed explicitly in the test and cannot silently skip a case.
+The all-entity matrices are data-driven and expand automatically when PacketEvents or bundled entity-data changes. At `0.11.0` they cover every one of the 5,257 snapshot/entity schemas, every one of the 7,180 registered server-version/entity schema combinations, and actual Netty encoding for all 7,180 corresponding spawn sequences. Abstract entity-data classes and snapshot-only classes are covered by the schema matrix; every concrete PacketEvents type registered for each of the 61 supported server protocol versions is also covered by the wire matrix. Reviewed unsupported snapshot fields must be listed explicitly in the test and cannot silently skip a case.
 
-The black-box gate starts a temporary Paper 1.21.11 server with PacketEvents 2.14.0 and drives it with Mineflayer. It validates spawn decoding, metadata-backed entity identity, relative movement, an attack routed back through `handleInteraction`, and an atomic Text Display translation plus root-anchor relocation bundle:
+The black-box gate starts a temporary Paper 1.21.11 server with PacketEvents 2.15.1 and drives it with Mineflayer. It validates spawn decoding, metadata-backed entity identity, relative movement, an attack routed back through `handleInteraction`, an atomic Text Display translation plus root-anchor relocation bundle, bundled spawns, incremental metadata, animations, and grouped removal:
 
 ```bash
 ./gradlew mineflayerE2e
